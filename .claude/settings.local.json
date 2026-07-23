@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s \"https://api.openweathermap.org/data/2.5/weather?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/2.5/forecast?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/3.0/onecall?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/3.0/onecall/timemachine?lat=43.65&lon=-79.38&dt=1753056000&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"http://api.openweathermap.org/geo/1.0/zip?zip=M5H2N2,CA&appid=25e637fabc9ea27650650df26bc4059f\")",
+      "Bash(curl -s \"http://api.openweathermap.org/geo/1.0/zip?zip=M5H%202N2,CA&appid=25e637fabc9ea27650650df26bc4059f\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/2.5/onecall?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/2.5/onecall/timemachine?lat=43.65&lon=-79.38&dt=1753056000&appid=25e637fabc9ea27650650df26bc4059f&units=metric\")",
+      "Bash(curl -s \"https://history.openweathermap.org/data/2.5/aggregated/year?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f\")",
+      "Bash(curl -s \"https://api.openweathermap.org/data/2.5/weather?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f\" -w \"\\\\nHTTP:%{http_code}\\\\n\" -o /dev/null)",
+      "Bash(python3 *)",
+      "Bash(pip3 install *)"
+    ]
+  }
+}
