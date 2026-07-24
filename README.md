@@ -1,20 +1,18 @@
 # Weather App
 
-A Canadian weather data pipeline built on [Open-Meteo](https://open-meteo.com/), a free weather API that requires no signup or API key. It combines real historical weather, today's live observation, and a daily forecast into a model-ready dataset, with one row per postal code, for any city in Canada.
+A Canadian **current weather** pipeline built on [OpenWeatherMap](https://openweathermap.org/current)'s free API tier. It returns today's live conditions, with one row per postal code, for any city in Canada. Run it interactively from the command line and it'll ask which province and city you want.
 
 ## How it works
 
-The pipeline runs in four stages:
+The pipeline runs in three stages:
 
-1. **Reference data** — postal codes, with city, province, and lat/lon, are looked up directly from the bundled `CanadianPostalCodes202403.csv` (every Canadian postal code) rather than a hand-curated list or a geocoding API call. For each requested city, 15 postal codes are sampled, spread evenly across the city's full postal code list so the sample spans the city geographically rather than clustering in one neighborhood.
+1. **Reference data** — postal codes, with city, province, and lat/lon, are looked up from `mban_db.uploads.ca_postal_codes` over PostgreSQL (every Canadian postal code) rather than a hand-curated list or a geocoding API call. For each requested city, 15 postal codes are sampled, spread evenly across the city's full postal code list so the sample spans the city geographically rather than clustering in one neighborhood.
 
-2. **Weather retrieval** — for each of a city's 15 sampled postal codes, via Open-Meteo (no API key required):
-   - Current + forecast (`api.open-meteo.com/v1/forecast`) — today's live conditions plus a multi-day daily forecast, in one call.
-   - Historical daily weather (`archive-api.open-meteo.com/v1/archive`) — real reanalysis-based daily weather for the requested historical window, in one call covering the whole date range. Results are cached to `data/historical_weather_archive.csv` so later runs only fetch newly-elapsed days.
+2. **Weather retrieval** — for each of a city's 15 sampled postal codes, today's live current weather is fetched from OpenWeatherMap (`api.openweathermap.org/data/2.5/weather`) — this endpoint is on OWM's free tier, no paid subscription required.
 
-3. **Cleaning** — every source is normalized into a shared schema. Rows are **not** aggregated across postal codes: each row represents one postal code, on one date, from one source, so the output is 15 real points per city rather than a single city-wide average.
+3. **Cleaning** — every response is normalized into a shared schema. Rows are **not** aggregated across postal codes: each row represents one postal code's live reading, so the output is 15 real points per city rather than a single city-wide average.
 
-4. **Feature engineering** (see [`engineer_features`](#feature-engineering)) — date/time and weather text columns are turned into model-ready numeric features. Runs automatically inside `weather_info()`.
+4. **Feature engineering** (`engineer=True` by default) — a few derived columns are added right next to the raw column they come from: `date` → `date_unix` (Unix seconds), `weather_main` → one-hot `weather_main_<category>` columns, and `wind_deg_avg` → `wind_deg_sin` / `wind_deg_cos` (direction as a continuous vector, avoiding the 359°/0° wraparound). Pass `engineer=False` to `weather_info()` to skip this and get only the raw columns.
 
 ## Setup
 
@@ -22,76 +20,88 @@ The pipeline runs in four stages:
 pip install -r requirements.txt
 ```
 
-No API key or `.env` file is needed — Open-Meteo's free tier doesn't require signup.
+You'll need a free OpenWeatherMap API key (get one at [openweathermap.org/appid](https://openweathermap.org/appid)). Put it in a `.env` file in the project root:
 
-The pipeline expects `CanadianPostalCodes202403.csv` (postal code, city, province, time zone, lat/lon for every Canadian postal code) in the project root — this is the lookup table used to sample postal codes for a city, so no calls to a geocoding API are needed either.
+```
+OWM_API_KEY=your_key_here
+DATABASE_URL=postgresql://user:password@host:port/dbname
+POSTAL_CODE_DATABASE_URL=postgresql://user:password@host:port/mban_db
+```
+
+`POSTAL_CODE_DATABASE_URL` points at the `mban_db` database holding `uploads.ca_postal_codes` (postal code, region, province, lat/lon for every Canadian postal code) — this is the lookup table used to sample postal codes for a city, so no calls to a geocoding API are needed. `DATABASE_URL` is where each city's fetched weather is upserted (see below); the two can point at different databases.
 
 ## Usage
+
+Run the interactive CLI and answer the prompts:
+
+```bash
+python weather_app.py
+```
+
+```
+Canadian Current Weather
+
+Which province do you live in? (name or abbreviation, e.g. Ontario or ON): Ontario
+Which city would you like the weather for? Toronto
+
+Fetching current weather for Toronto, Ontario...
+...
+Toronto, Ontario: avg 21.3C across 15 postal codes sampled
+Saved to data/uploads/Ontario_Toronto.csv
+Uploaded to PostgreSQL (uploads.on_toronto)
+```
+
+Or call the pipeline directly from Python:
 
 ```python
 from weather_pipeline import weather_info
 
-uploads = weather_info("Ontario", "Toronto")
+current = weather_info("Ontario", "Toronto")
 ```
 
-This returns a single DataFrame (`uploads`) with **one row per postal code, per date, per source** (15 postal codes x however many dates, not aggregated into a city-wide figure), combining:
-- up to `historical_days` days of real history (default 30)
-- today's live observation
-- the next `forecast_days` days of forecast (default 5)
-
-By default the result is also saved to `data/uploads/<province>_<city>.csv`, and is already run through [`engineer_features`](#feature-engineering) (pass `engineer=False` for the raw, human-readable columns instead — see below).
+This returns a DataFrame (`current`) with **one row per sampled postal code** (up to 15), not aggregated into a city-wide figure. By default the result is also saved to `data/uploads/<province>_<city>.csv`.
 
 `province_name` accepts either a full province name (`"Ontario"`) or its two-letter abbreviation (`"ON"`), case-insensitive.
 
-### Feature engineering
+### PostgreSQL upload
 
-`weather_info()` runs its result through `engineer_features()` before returning it (`engineer=True` by default), which *adds* model-ready numeric features derived from the date/time and weather text columns — the raw columns are kept, not replaced, so you can inspect a raw column and what it was engineered into side by side. Each engineered column is inserted immediately next to the raw column it came from. You can also call it yourself on a raw dataframe (e.g. one fetched with `engineer=False`):
+Each city gets its own table, named from the province abbreviation and city (see `city_table_name`), e.g. `uploads.on_toronto` for Ontario/Toronto or `uploads.bc_vancouver` for British Columbia/Vancouver:
 
 ```python
-from weather_pipeline import weather_info, engineer_features
+from weather_pipeline import weather_info
 
-raw = weather_info("Ontario", "Toronto", engineer=False)
-uploads = engineer_features(raw)
+current = weather_info("Ontario", "Toronto", save_to_db=True)
 ```
 
-| Raw column | Adjacent engineered column(s) |
-|---|---|
-| `date` | `date_unix` — Unix seconds |
-| `source` | one-hot: `source_historical`, `source_current`, `source_forecast` |
-| `weather_main` | one-hot: `weather_clear`, `weather_clouds`, `weather_drizzle`, `weather_fog`, `weather_rain`, `weather_snow`, `weather_thunderstorm` (fixed set — see `WEATHER_MAIN_CATEGORIES` — so columns are consistent even if a condition never occurs) |
-| `weather_description` | `precip_intensity` (0=none/unspecified, 1=light/slight, 2=moderate, 3=heavy/dense/violent), `is_freezing` (1 if "freezing" appears, e.g. freezing rain/drizzle) |
-| `sunrise` / `sunset` | `sunrise_unix` / `sunset_unix` — Unix seconds |
-| `retrieved_at` | `retrieved_at_unix` — Unix seconds |
-
-`postal_code`, `province`, `city`, `lat`, `lon`, and `weather_id` (already numeric) are left as-is.
+The table is created if it doesn't exist yet, and rows are upserted keyed on `(postal_code, date)`, so re-running the same city/day updates in place instead of duplicating rows. Engineered columns beyond the fixed raw schema (e.g. a new `weather_main_<category>`) are added on the fly with `ALTER TABLE ADD COLUMN IF NOT EXISTS`.
 
 ### Available provinces and cities
 
-Any city in the lookup table can be requested — this covers all 13 Canadian provinces/territories:
+Any city/region in the lookup table can be requested — this covers all 13 Canadian provinces/territories. Note that `mban_db.uploads.ca_postal_codes` groups postal codes by broader region rather than by individual municipality, so the counts below are lower than a per-municipality city list would be:
 
-| Province | Abbr. | Cities |
+| Province | Abbr. | Regions |
 |---|---|---|
-| Alberta | AB | 628 |
-| British Columbia | BC | 481 |
-| Manitoba | MB | 481 |
-| New Brunswick | NB | 1,171 |
-| Newfoundland and Labrador | NL | 452 |
-| Nova Scotia | NS | 730 |
-| Northwest Territories | NT | 29 |
-| Nunavut | NU | 27 |
-| Ontario | ON | 1,261 |
-| Prince Edward Island | PE | 107 |
-| Quebec | QC | 1,269 |
-| Saskatchewan | SK | 689 |
-| Yukon | YT | 18 |
+| Alberta | AB | 19 |
+| British Columbia | BC | 29 |
+| Manitoba | MB | 23 |
+| New Brunswick | NB | 15 |
+| Newfoundland and Labrador | NL | 11 |
+| Nova Scotia | NS | 18 |
+| Northwest Territories | NT | 6 |
+| Nunavut | NU | 3 |
+| Ontario | ON | 49 |
+| Prince Edward Island | PE | 3 |
+| Quebec | QC | 17 |
+| Saskatchewan | SK | 18 |
+| Yukon | YT | 1 |
 
-The full list of city names for every province is generated in [`data/available_locations.md`](data/available_locations.md). Regenerate it after refreshing the postal code CSV with:
+The full list of city names for every province is generated in [`data/available_locations.md`](data/available_locations.md). Regenerate it after `mban_db.uploads.ca_postal_codes` is refreshed with:
 
 ```bash
 python -c "from weather_pipeline import write_available_locations_doc; write_available_locations_doc()"
 ```
 
-Run the module directly for a quick example against Toronto:
+Run the pipeline module directly for a quick example against Toronto:
 
 ```bash
 python weather_pipeline.py
@@ -99,11 +109,11 @@ python weather_pipeline.py
 
 ## Data layout
 
+The postal code lookup table lives in `mban_db.uploads.ca_postal_codes` (PostgreSQL), not in the repo.
+
 ```
-CanadianPostalCodes202403.csv     # postal code lookup table (source data, tracked in git)
 data/
   available_locations.md          # generated: every province and city in the lookup table (tracked in git)
-  historical_weather_archive.csv  # cached historical daily observations
   uploads/                        # final per-city output CSVs
 ```
 
