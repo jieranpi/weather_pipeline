@@ -12,7 +12,10 @@
       "Bash(curl -s \"https://history.openweathermap.org/data/2.5/aggregated/year?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f\")",
       "Bash(curl -s \"https://api.openweathermap.org/data/2.5/weather?lat=43.65&lon=-79.38&appid=25e637fabc9ea27650650df26bc4059f\" -w \"\\\\nHTTP:%{http_code}\\\\n\" -o /dev/null)",
       "Bash(python3 *)",
-      "Bash(pip3 install *)"
+      "Bash(pip3 install *)",
+      "Bash(git check-ignore *)",
+      "Bash(curl -s \"https://api.open-meteo.com/v1/forecast?latitude=43.65&longitude=-79.38&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,showers,snowfall,weather_code,cloud_cover,pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,precipitation_sum,rain_sum,snowfall_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant&timezone=UTC&forecast_days=6\")",
+      "Bash(curl *)"
     ]
   }
 }

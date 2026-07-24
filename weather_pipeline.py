@@ -1,27 +1,36 @@
 """
-Canadian weather data pipeline built on the OpenWeatherMap free API tier.
+Canadian weather data pipeline built on Open-Meteo (https://open-meteo.com/),
+a free weather API that requires no signup or API key.
 
-Stage 1 - Reference data: 10 Canadian cities, each represented by 3 real
-6-letter postal codes spread across different neighborhoods (not just one
-downtown point), geocoded to lat/lon via OWM's Geocoding API.
+Stage 1 - Reference data: postal codes are looked up directly from the
+bundled CanadianPostalCodes202403.csv (every Canadian postal code, with
+city, province, and lat/lon), rather than a hand-curated list or a
+geocoding API call. For each requested city, up to POSTAL_CODES_PER_CITY
+(15) postal codes are sampled, spread evenly across the city's full postal
+code list so the sample spans the city geographically rather than
+clustering in one neighborhood.
 
 Stage 2 - Weather retrieval, for whichever city weather_info() is called
-with, fetched separately for each of that city's 3 sampled postal codes:
-  - Current weather                (/data/2.5/weather              - free)
-  - 5 day / 3 hour forecast        (/data/2.5/forecast             - free)
-  - Historical daily weather       (/data/3.0/onecall/timemachine  - requires
-    the separate "One Call by Call" subscription on your OWM account, but is
-    free for the first 1,000 calls/day). Each call returns a single hourly
-    snapshot (taken at 12:00 UTC) for one past day, so up to `historical_days`
-    calls are made per postal code the first time a city is requested; results
-    are cached to a local archive file so later runs only fetch newly-elapsed
-    days.
+with, fetched separately for each of that city's 15 sampled postal codes:
+  - Current + forecast  (api.open-meteo.com/v1/forecast)      - today's live
+    conditions plus a multi-day daily forecast, in a single call.
+  - Historical daily weather (archive-api.open-meteo.com/v1/archive) - real
+    reanalysis-based daily weather for the requested historical window, in a
+    single call covering the whole date range. Results are cached to a
+    local archive file so later runs only fetch newly-elapsed days.
 
-Stage 3 - Cleaning: every source is normalized into one shared daily-level
-schema, then the 3 postal-code points for the city are aggregated (mean for
-numeric fields, mode for weather condition) into one row per date per
-source, so the result represents the whole city rather than a single point,
-and is ready to feed into a model without per-source special-casing.
+Stage 3 - Cleaning: every source is normalized into one shared schema, with
+one row per postal code per date per source - no aggregation across postal
+codes, so each row represents a single real point rather than a city-wide
+average.
+
+Stage 4 - Feature engineering (see engineer_features): adds model-ready
+numeric features derived from the date/time and weather text columns -
+Unix timestamps, one-hot encoded source/weather_main, and precipitation
+intensity/freezing flags parsed from weather_description - each placed
+right next to the raw column it came from, for easy side-by-side
+inspection. The raw columns are kept, not dropped. Runs by default inside
+weather_info(); pass engineer=False to skip it.
 
 Usage:
     from weather_pipeline import weather_info
@@ -30,22 +39,11 @@ Usage:
 
 from __future__ import annotations
 
-import os
-import statistics
-from collections import Counter
-from datetime import datetime, timedelta, timezone
-from datetime import time as dt_time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 import requests
-
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv()
-except ImportError:
-    pass
 
 # ---------------------------------------------------------------------------
 # Stage 1: reference data
@@ -55,53 +53,132 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-POSTAL_CODE_REFERENCE_PATH = DATA_DIR / "postal_code_reference.csv"
+POSTAL_CODE_LOOKUP_PATH = BASE_DIR / "CanadianPostalCodes202403.csv"
+AVAILABLE_LOCATIONS_DOC_PATH = DATA_DIR / "available_locations.md"
 HISTORICAL_ARCHIVE_PATH = DATA_DIR / "historical_weather_archive.csv"
 UPLOADS_DIR = DATA_DIR / "uploads"
 UPLOADS_DIR.mkdir(exist_ok=True)
 
-CURRENT_WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
-FORECAST_URL = "https://api.openweathermap.org/data/2.5/forecast"
-HISTORICAL_URL = "https://api.openweathermap.org/data/3.0/onecall/timemachine"
-GEOCODE_ZIP_URL = "https://api.openweathermap.org/geo/1.0/zip"
-
 REQUEST_TIMEOUT_SECONDS = 15
 
-# 10 Canadian cities across 8 provinces, each sampled with 3 real postal
-# codes spread across different neighborhoods, so a city's weather is an
-# aggregate over multiple points rather than a single downtown reading.
-CANADIAN_LOCATIONS = [
-    {"province": "Ontario", "city": "Toronto", "postal_code": "M5H2N2"},   # downtown/financial district
-    {"province": "Ontario", "city": "Toronto", "postal_code": "M4C1A1"},   # east side (Danforth)
-    {"province": "Ontario", "city": "Toronto", "postal_code": "M6H1A1"},   # west end (Dufferin)
-    {"province": "Ontario", "city": "Ottawa", "postal_code": "K1A0B1"},    # downtown/government core
-    {"province": "Ontario", "city": "Ottawa", "postal_code": "K2B1A1"},    # west end (Bells Corners)
-    {"province": "Ontario", "city": "Ottawa", "postal_code": "K1S1A1"},    # south-central (Glebe)
-    {"province": "Quebec", "city": "Montreal", "postal_code": "H2Y1C6"},   # Old Montreal
-    {"province": "Quebec", "city": "Montreal", "postal_code": "H1X1A1"},   # east (Rosemont)
-    {"province": "Quebec", "city": "Montreal", "postal_code": "H3H1A1"},   # west (Westmount area)
-    {"province": "British Columbia", "city": "Vancouver", "postal_code": "V6B1A1"},  # downtown
-    {"province": "British Columbia", "city": "Vancouver", "postal_code": "V5K1A1"},  # east van
-    {"province": "British Columbia", "city": "Vancouver", "postal_code": "V6R1A1"},  # west (Point Grey)
-    {"province": "Alberta", "city": "Calgary", "postal_code": "T2P1J9"},   # downtown
-    {"province": "Alberta", "city": "Calgary", "postal_code": "T2E1A1"},   # NE (Bridgeland)
-    {"province": "Alberta", "city": "Calgary", "postal_code": "T3B1A1"},   # NW (Montgomery)
-    {"province": "Alberta", "city": "Edmonton", "postal_code": "T5J2Z1"},  # downtown
-    {"province": "Alberta", "city": "Edmonton", "postal_code": "T6E1A1"},  # south side
-    {"province": "Alberta", "city": "Edmonton", "postal_code": "T5T1A1"},  # west end
-    {"province": "Manitoba", "city": "Winnipeg", "postal_code": "R3C4T3"}, # downtown
-    {"province": "Manitoba", "city": "Winnipeg", "postal_code": "R2C1A1"}, # east (Transcona)
-    {"province": "Manitoba", "city": "Winnipeg", "postal_code": "R3T1A1"}, # south (Fort Garry)
-    {"province": "Saskatchewan", "city": "Saskatoon", "postal_code": "S7K3J5"},  # downtown
-    {"province": "Saskatchewan", "city": "Saskatoon", "postal_code": "S7H1A1"},  # south
-    {"province": "Saskatchewan", "city": "Saskatoon", "postal_code": "S7L1A1"},  # north
-    {"province": "Nova Scotia", "city": "Halifax", "postal_code": "B3J3K5"},  # downtown
-    {"province": "Nova Scotia", "city": "Halifax", "postal_code": "B3H1A1"},  # south end
-    {"province": "Nova Scotia", "city": "Halifax", "postal_code": "B3M1A1"},  # west (Clayton Park)
-    {"province": "New Brunswick", "city": "Moncton", "postal_code": "E1C5E1"},  # central
-    {"province": "New Brunswick", "city": "Moncton", "postal_code": "E1E1A1"},  # Moncton
-    {"province": "New Brunswick", "city": "Moncton", "postal_code": "E1H1A1"},  # Moncton Parish
-]
+# Number of postal codes sampled per city, spread evenly across that city's
+# full postal code list (see select_postal_codes_for_city).
+POSTAL_CODES_PER_CITY = 15
+
+PROVINCE_ABBR_TO_NAME = {
+    "AB": "Alberta",
+    "BC": "British Columbia",
+    "MB": "Manitoba",
+    "NB": "New Brunswick",
+    "NL": "Newfoundland and Labrador",
+    "NS": "Nova Scotia",
+    "NT": "Northwest Territories",
+    "NU": "Nunavut",
+    "ON": "Ontario",
+    "PE": "Prince Edward Island",
+    "QC": "Quebec",
+    "SK": "Saskatchewan",
+    "YT": "Yukon",
+}
+PROVINCE_NAME_TO_ABBR = {name.casefold(): abbr for abbr, name in PROVINCE_ABBR_TO_NAME.items()}
+
+
+def _resolve_province_abbr(province_name: str) -> str:
+    """Accept either a full province name ("Ontario") or its two-letter
+    abbreviation ("ON"), case-insensitive, and return the abbreviation."""
+    key = province_name.strip().casefold()
+    if key.upper() in PROVINCE_ABBR_TO_NAME:
+        return key.upper()
+    if key in PROVINCE_NAME_TO_ABBR:
+        return PROVINCE_NAME_TO_ABBR[key]
+    raise ValueError(
+        f"Unknown province {province_name!r}. Expected a Canadian province name "
+        f"or abbreviation, one of: {', '.join(sorted(PROVINCE_ABBR_TO_NAME))}."
+    )
+
+
+_POSTAL_CODE_LOOKUP: pd.DataFrame | None = None
+
+
+def load_postal_code_lookup() -> pd.DataFrame:
+    """Load the full Canadian postal code lookup table (postal code, city,
+    province, lat/lon for every Canadian postal code), cached in memory
+    after the first read since the source file doesn't change at runtime."""
+    global _POSTAL_CODE_LOOKUP
+    if _POSTAL_CODE_LOOKUP is None:
+        if not POSTAL_CODE_LOOKUP_PATH.exists():
+            raise FileNotFoundError(
+                f"Postal code lookup table not found at {POSTAL_CODE_LOOKUP_PATH}. "
+                "Expected CanadianPostalCodes202403.csv in the project root."
+            )
+        lookup = pd.read_csv(
+            POSTAL_CODE_LOOKUP_PATH,
+            dtype={"POSTAL_CODE": str, "CITY": str, "PROVINCE_ABBR": str},
+        )
+        lookup["LATITUDE"] = pd.to_numeric(lookup["LATITUDE"], errors="coerce")
+        lookup["LONGITUDE"] = pd.to_numeric(lookup["LONGITUDE"], errors="coerce")
+        lookup = lookup.dropna(subset=["LATITUDE", "LONGITUDE"])
+        _POSTAL_CODE_LOOKUP = lookup
+    return _POSTAL_CODE_LOOKUP
+
+
+def select_postal_codes_for_city(
+    province_name: str, city_name: str, n: int = POSTAL_CODES_PER_CITY
+) -> list[dict]:
+    """Return up to `n` postal codes (postal_code/province/city/lat/lon) for
+    a city, sampled evenly across its full postal code list (sorted by
+    postal code) so the sample spans the city geographically rather than
+    clustering in one area."""
+    abbr = _resolve_province_abbr(province_name)
+    lookup = load_postal_code_lookup()
+
+    matches = lookup[
+        (lookup["PROVINCE_ABBR"] == abbr)
+        & (lookup["CITY"].str.casefold() == city_name.strip().casefold())
+    ].sort_values("POSTAL_CODE").reset_index(drop=True)
+
+    if matches.empty:
+        raise ValueError(
+            f"No postal codes found for city={city_name!r}, province={province_name!r}. "
+            f"See {AVAILABLE_LOCATIONS_DOC_PATH.relative_to(BASE_DIR)} for the full list "
+            "of valid provinces and cities."
+        )
+
+    if len(matches) > n:
+        positions = sorted({round(i * (len(matches) - 1) / (n - 1)) for i in range(n)})
+        remaining = [i for i in range(len(matches)) if i not in positions]
+        while len(positions) < n and remaining:
+            positions.append(remaining.pop(0))
+            positions.sort()
+        matches = matches.iloc[positions]
+
+    province_full = PROVINCE_ABBR_TO_NAME[abbr]
+    return [
+        {
+            "postal_code": row.POSTAL_CODE,
+            "province": province_full,
+            "city": row.CITY,
+            "lat": row.LATITUDE,
+            "lon": row.LONGITUDE,
+        }
+        for row in matches.itertuples(index=False)
+    ]
+
+
+def write_available_locations_doc(path: Path = AVAILABLE_LOCATIONS_DOC_PATH) -> Path:
+    """Regenerate the markdown doc listing every province and every city
+    available in the postal code lookup table. Run this again if
+    CanadianPostalCodes202403.csv is ever refreshed."""
+    lookup = load_postal_code_lookup()
+    lines = ["# Available provinces and cities", ""]
+    for abbr in sorted(PROVINCE_ABBR_TO_NAME):
+        cities = sorted(lookup.loc[lookup["PROVINCE_ABBR"] == abbr, "CITY"].unique())
+        lines.append(f"## {PROVINCE_ABBR_TO_NAME[abbr]} ({abbr}) - {len(cities)} cities")
+        lines.append(", ".join(cities))
+        lines.append("")
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
 
 # Detail-level schema: one row per postal code per date per source. Fields
 # that don't apply to a given source (e.g. precipitation probability for a
@@ -120,131 +197,136 @@ DETAIL_COLUMNS = [
     "retrieved_at",
 ]
 
-# City-level schema: DETAIL_COLUMNS aggregated across a city's sampled
-# postal codes into one row per date per source. `postal_code`/lat/lon are
-# replaced by the set of codes sampled and their mean coordinates.
-CITY_COLUMNS = [
-    "province", "city", "postal_codes_sampled", "n_postal_codes_sampled",
-    "lat", "lon",
-    "date", "source",
-    "temp_avg_c", "temp_min_c", "temp_max_c", "feels_like_avg_c",
-    "humidity_avg_pct", "pressure_avg_hpa",
-    "wind_speed_avg_ms", "wind_deg_avg", "wind_gust_max_ms",
-    "clouds_avg_pct", "visibility_avg_m",
-    "precipitation_prob_avg", "rain_mm", "snow_mm",
-    "weather_main", "weather_description", "weather_id",
-    "sunrise", "sunset",
-    "retrieved_at",
+DETAIL_NUMERIC_COLS = [
+    "lat", "lon", "temp_avg_c", "temp_min_c", "temp_max_c", "feels_like_avg_c",
+    "humidity_avg_pct", "pressure_avg_hpa", "wind_speed_avg_ms", "wind_deg_avg",
+    "wind_gust_max_ms", "clouds_avg_pct", "visibility_avg_m",
+    "precipitation_prob_avg", "rain_mm", "snow_mm", "weather_id",
 ]
-
-
-def _get_api_key(api_key: str | None) -> str:
-    key = api_key or os.environ.get("OWM_API_KEY")
-    if not key:
-        raise ValueError(
-            "No OpenWeatherMap API key found. Pass api_key=..., or set "
-            "OWM_API_KEY in the environment / a .env file."
-        )
-    return key
 
 
 def _get(url: str, params: dict) -> dict:
     response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
     payload = response.json()
     if response.status_code != 200:
-        message = payload.get("message", response.text)
-        raise RuntimeError(f"OpenWeatherMap request to {url} failed ({response.status_code}): {message}")
+        message = payload.get("reason", response.text)
+        raise RuntimeError(f"Open-Meteo request to {url} failed ({response.status_code}): {message}")
     return payload
-
-
-def geocode_postal_code(postal_code: str, api_key: str) -> tuple[float, float]:
-    """Resolve a Canadian postal code to (lat, lon) via OWM's zip geocoder.
-
-    OWM's zip endpoint expects the postal code WITHOUT the internal space
-    (e.g. "M5H2N2", not "M5H 2N2").
-    """
-    payload = _get(GEOCODE_ZIP_URL, {"zip": f"{postal_code},CA", "appid": api_key})
-    return payload["lat"], payload["lon"]
-
-
-def build_postal_code_reference(api_key: str | None = None, refresh: bool = False) -> pd.DataFrame:
-    """Stage 1 output: the 30 Canadian postal codes (3 per city x 10 cities)
-    with geocoded lat/lon.
-
-    Cached to disk since lat/lon for a postal code never changes; pass
-    refresh=True to re-geocode against the live API.
-    """
-    if POSTAL_CODE_REFERENCE_PATH.exists() and not refresh:
-        return pd.read_csv(POSTAL_CODE_REFERENCE_PATH)
-
-    key = _get_api_key(api_key)
-    rows = []
-    for location in CANADIAN_LOCATIONS:
-        lat, lon = geocode_postal_code(location["postal_code"], key)
-        rows.append({**location, "lat": lat, "lon": lon})
-
-    reference = pd.DataFrame(rows)
-    reference.to_csv(POSTAL_CODE_REFERENCE_PATH, index=False)
-    return reference
 
 
 # ---------------------------------------------------------------------------
 # Stage 2: weather retrieval
 # ---------------------------------------------------------------------------
 
-def _fetch_current_weather(lat: float, lon: float, api_key: str) -> dict:
-    return _get(CURRENT_WEATHER_URL, {"lat": lat, "lon": lon, "appid": api_key, "units": "metric"})
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+
+# A single point-in-time reading, used for the "current" row.
+CURRENT_VARS = [
+    "temperature_2m", "relative_humidity_2m", "apparent_temperature",
+    "rain", "snowfall", "weather_code", "cloud_cover", "visibility",
+    "surface_pressure", "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m",
+]
+
+# Daily aggregates, shared by both the forecast and archive endpoints so one
+# cleaning function can handle both "forecast" and "historical" rows.
+# Fields not offered for a given endpoint (e.g. precipitation probability on
+# the archive endpoint) simply come back null, matching DETAIL_COLUMNS'
+# "leave NaN if not applicable" convention.
+DAILY_VARS = [
+    "weather_code", "temperature_2m_max", "temperature_2m_min", "temperature_2m_mean",
+    "apparent_temperature_mean", "sunrise", "sunset",
+    "precipitation_probability_max", "rain_sum", "snowfall_sum",
+    "wind_speed_10m_mean", "wind_gusts_10m_max", "wind_direction_10m_dominant",
+    "relative_humidity_2m_mean", "surface_pressure_mean", "cloud_cover_mean",
+]
+
+# WMO weather codes (used by Open-Meteo) -> (weather_main, weather_description),
+# grouped to loosely mirror OWM's weather_main categories.
+WMO_WEATHER_CODES = {
+    0: ("Clear", "clear sky"),
+    1: ("Clouds", "mainly clear"),
+    2: ("Clouds", "partly cloudy"),
+    3: ("Clouds", "overcast"),
+    45: ("Fog", "fog"),
+    48: ("Fog", "depositing rime fog"),
+    51: ("Drizzle", "light drizzle"),
+    53: ("Drizzle", "moderate drizzle"),
+    55: ("Drizzle", "dense drizzle"),
+    56: ("Drizzle", "light freezing drizzle"),
+    57: ("Drizzle", "dense freezing drizzle"),
+    61: ("Rain", "slight rain"),
+    63: ("Rain", "moderate rain"),
+    65: ("Rain", "heavy rain"),
+    66: ("Rain", "light freezing rain"),
+    67: ("Rain", "heavy freezing rain"),
+    71: ("Snow", "slight snow fall"),
+    73: ("Snow", "moderate snow fall"),
+    75: ("Snow", "heavy snow fall"),
+    77: ("Snow", "snow grains"),
+    80: ("Rain", "slight rain showers"),
+    81: ("Rain", "moderate rain showers"),
+    82: ("Rain", "violent rain showers"),
+    85: ("Snow", "slight snow showers"),
+    86: ("Snow", "heavy snow showers"),
+    95: ("Thunderstorm", "thunderstorm"),
+    96: ("Thunderstorm", "thunderstorm with slight hail"),
+    99: ("Thunderstorm", "thunderstorm with heavy hail"),
+}
 
 
-def _fetch_forecast(lat: float, lon: float, api_key: str) -> dict:
-    return _get(FORECAST_URL, {"lat": lat, "lon": lon, "appid": api_key, "units": "metric"})
+# Fixed so one-hot encoding (see engineer_features) always produces the same
+# columns, regardless of which weather conditions happen to appear in a
+# given result set.
+WEATHER_MAIN_CATEGORIES = sorted({main for main, _ in WMO_WEATHER_CODES.values()})
 
 
-def _fetch_historical_day(lat: float, lon: float, target_date, api_key: str) -> dict:
-    """Fetch one hourly snapshot (12:00 UTC) for a past date via OWM's One
-    Call 3.0 timemachine endpoint."""
-    target_dt = datetime.combine(target_date, dt_time(12, 0), tzinfo=timezone.utc)
-    try:
-        return _get(HISTORICAL_URL, {
-            "lat": lat, "lon": lon, "dt": int(target_dt.timestamp()),
-            "appid": api_key, "units": "metric",
-        })
-    except RuntimeError as e:
-        if "401" in str(e):
-            raise RuntimeError(
-                f"{e}\nHistorical weather (One Call 3.0 timemachine) requires the "
-                "separate 'One Call by Call' subscription on your OpenWeatherMap "
-                "account (openweathermap.org/price) - it's free for the first "
-                "1,000 calls/day but must be explicitly activated."
-            ) from e
-        raise
+def _describe_weather_code(code) -> tuple[str | None, str | None]:
+    if code is None or (isinstance(code, float) and pd.isna(code)):
+        return None, None
+    return WMO_WEATHER_CODES.get(int(code), (None, None))
 
 
-def _mode(values: list) -> object | None:
-    values = [v for v in values if v is not None]
-    if not values:
-        return None
-    return Counter(values).most_common(1)[0][0]
+def _kmh_to_ms(value):
+    return value / 3.6 if value is not None else None
 
 
-def _mean(values: list) -> float | None:
-    values = [v for v in values if v is not None]
-    return statistics.fmean(values) if values else None
+def _cm_to_mm(value):
+    return value * 10 if value is not None else None
+
+
+def _fetch_current_and_forecast(lat: float, lon: float, forecast_days: int) -> dict:
+    """One call covering today's live conditions (`current`) and the next
+    `forecast_days` days of daily forecast (`daily`, including today)."""
+    return _get(OPEN_METEO_FORECAST_URL, {
+        "latitude": lat, "longitude": lon,
+        "current": ",".join(CURRENT_VARS),
+        "daily": ",".join(DAILY_VARS),
+        "timezone": "UTC",
+        "forecast_days": forecast_days,
+    })
+
+
+def _fetch_historical_range(lat: float, lon: float, start: date, end: date) -> dict:
+    """One call covering every day in [start, end] via Open-Meteo's
+    reanalysis-based historical archive."""
+    return _get(OPEN_METEO_ARCHIVE_URL, {
+        "latitude": lat, "longitude": lon,
+        "daily": ",".join(DAILY_VARS),
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "timezone": "UTC",
+    })
 
 
 # ---------------------------------------------------------------------------
 # Stage 3: cleaning into the shared schema
 # ---------------------------------------------------------------------------
 
-def _clean_current(raw: dict, location: dict) -> dict:
-    main = raw.get("main", {})
-    wind = raw.get("wind", {})
-    clouds = raw.get("clouds", {})
-    weather = (raw.get("weather") or [{}])[0]
-    sys_ = raw.get("sys", {})
-    rain = raw.get("rain", {})
-    snow = raw.get("snow", {})
-    obs_time = datetime.fromtimestamp(raw["dt"], tz=timezone.utc)
+def _clean_current(raw: dict, location: dict, today_sunrise: str | None, today_sunset: str | None) -> dict:
+    current = raw.get("current") or {}
+    weather_main, weather_description = _describe_weather_code(current.get("weather_code"))
+    temp = current.get("temperature_2m")
 
     return {
         "postal_code": location["postal_code"],
@@ -252,138 +334,72 @@ def _clean_current(raw: dict, location: dict) -> dict:
         "city": location["city"],
         "lat": location["lat"],
         "lon": location["lon"],
-        "date": obs_time.date().isoformat(),
+        "date": (current.get("time") or "")[:10] or None,
         "source": "current",
-        "temp_avg_c": main.get("temp"),
-        "temp_min_c": main.get("temp_min"),
-        "temp_max_c": main.get("temp_max"),
-        "feels_like_avg_c": main.get("feels_like"),
-        "humidity_avg_pct": main.get("humidity"),
-        "pressure_avg_hpa": main.get("pressure"),
-        "wind_speed_avg_ms": wind.get("speed"),
-        "wind_deg_avg": wind.get("deg"),
-        "wind_gust_max_ms": wind.get("gust"),
-        "clouds_avg_pct": clouds.get("all"),
-        "visibility_avg_m": raw.get("visibility"),
-        "precipitation_prob_avg": None,  # not reported for real observations
-        "rain_mm": rain.get("1h", rain.get("3h")),
-        "snow_mm": snow.get("1h", snow.get("3h")),
-        "weather_main": weather.get("main"),
-        "weather_description": weather.get("description"),
-        "weather_id": weather.get("id"),
-        "sunrise": (
-            datetime.fromtimestamp(sys_["sunrise"], tz=timezone.utc).isoformat()
-            if sys_.get("sunrise") else None
-        ),
-        "sunset": (
-            datetime.fromtimestamp(sys_["sunset"], tz=timezone.utc).isoformat()
-            if sys_.get("sunset") else None
-        ),
-        "retrieved_at": datetime.now(tz=timezone.utc).isoformat(),
-    }
-
-
-def _clean_historical(raw: dict, location: dict, target_date) -> dict:
-    """Normalize one timemachine response (a single hourly snapshot) into the
-    shared detail schema. There's no true daily min/max here since it's one
-    reading, so temp_min_c/temp_max_c are set equal to temp_avg_c."""
-    entry = (raw.get("data") or [{}])[0]
-    weather = (entry.get("weather") or [{}])[0]
-    rain = entry.get("rain", {})
-    snow = entry.get("snow", {})
-    temp = entry.get("temp")
-
-    return {
-        "postal_code": location["postal_code"],
-        "province": location["province"],
-        "city": location["city"],
-        "lat": location["lat"],
-        "lon": location["lon"],
-        "date": target_date.isoformat(),
-        "source": "historical",
         "temp_avg_c": temp,
         "temp_min_c": temp,
         "temp_max_c": temp,
-        "feels_like_avg_c": entry.get("feels_like"),
-        "humidity_avg_pct": entry.get("humidity"),
-        "pressure_avg_hpa": entry.get("pressure"),
-        "wind_speed_avg_ms": entry.get("wind_speed"),
-        "wind_deg_avg": entry.get("wind_deg"),
-        "wind_gust_max_ms": entry.get("wind_gust"),
-        "clouds_avg_pct": entry.get("clouds"),
-        "visibility_avg_m": entry.get("visibility"),
+        "feels_like_avg_c": current.get("apparent_temperature"),
+        "humidity_avg_pct": current.get("relative_humidity_2m"),
+        "pressure_avg_hpa": current.get("surface_pressure"),
+        "wind_speed_avg_ms": _kmh_to_ms(current.get("wind_speed_10m")),
+        "wind_deg_avg": current.get("wind_direction_10m"),
+        "wind_gust_max_ms": _kmh_to_ms(current.get("wind_gusts_10m")),
+        "clouds_avg_pct": current.get("cloud_cover"),
+        "visibility_avg_m": current.get("visibility"),
         "precipitation_prob_avg": None,  # not reported for real observations
-        "rain_mm": rain.get("1h"),
-        "snow_mm": snow.get("1h"),
-        "weather_main": weather.get("main"),
-        "weather_description": weather.get("description"),
-        "weather_id": weather.get("id"),
-        "sunrise": (
-            datetime.fromtimestamp(entry["sunrise"], tz=timezone.utc).isoformat()
-            if entry.get("sunrise") else None
-        ),
-        "sunset": (
-            datetime.fromtimestamp(entry["sunset"], tz=timezone.utc).isoformat()
-            if entry.get("sunset") else None
-        ),
+        "rain_mm": current.get("rain"),
+        "snow_mm": _cm_to_mm(current.get("snowfall")),
+        "weather_main": weather_main,
+        "weather_description": weather_description,
+        "weather_id": current.get("weather_code"),
+        "sunrise": today_sunrise,
+        "sunset": today_sunset,
         "retrieved_at": datetime.now(tz=timezone.utc).isoformat(),
     }
 
 
-def _clean_forecast(raw: dict, location: dict) -> pd.DataFrame:
-    """Aggregate OWM's 3-hour forecast blocks (~40 over 5 days) into one row
-    per calendar date."""
-    by_date: dict[str, list[dict]] = {}
-    for entry in raw.get("list", []):
-        entry_time = datetime.fromtimestamp(entry["dt"], tz=timezone.utc)
-        by_date.setdefault(entry_time.date().isoformat(), []).append(entry)
-
+def _clean_daily(raw: dict, location: dict, source: str) -> pd.DataFrame:
+    """Normalize an Open-Meteo `daily` block (shared by both the forecast
+    and archive endpoints) into one DETAIL_COLUMNS row per date."""
+    daily = raw.get("daily") or {}
+    dates = daily.get("time", [])
     retrieved_at = datetime.now(tz=timezone.utc).isoformat()
-    rows = []
-    for date, entries in sorted(by_date.items()):
-        temps = [e["main"]["temp"] for e in entries]
-        feels = [e["main"].get("feels_like") for e in entries]
-        humidity = [e["main"].get("humidity") for e in entries]
-        pressure = [e["main"].get("pressure") for e in entries]
-        wind_speed = [e.get("wind", {}).get("speed") for e in entries]
-        wind_deg = [e.get("wind", {}).get("deg") for e in entries]
-        wind_gust = [e.get("wind", {}).get("gust") for e in entries]
-        clouds = [e.get("clouds", {}).get("all") for e in entries]
-        visibility = [e.get("visibility") for e in entries]
-        pop = [e.get("pop") for e in entries]
-        rain = [e.get("rain", {}).get("3h") for e in entries]
-        snow = [e.get("snow", {}).get("3h") for e in entries]
-        weather_mains = [(e.get("weather") or [{}])[0].get("main") for e in entries]
-        weather_descs = [(e.get("weather") or [{}])[0].get("description") for e in entries]
-        weather_ids = [(e.get("weather") or [{}])[0].get("id") for e in entries]
 
+    rows = []
+    for i, day in enumerate(dates):
+        def get(key, _i=i):
+            values = daily.get(key)
+            return values[_i] if values and _i < len(values) else None
+
+        weather_main, weather_description = _describe_weather_code(get("weather_code"))
         rows.append({
             "postal_code": location["postal_code"],
             "province": location["province"],
             "city": location["city"],
             "lat": location["lat"],
             "lon": location["lon"],
-            "date": date,
-            "source": "forecast",
-            "temp_avg_c": _mean(temps),
-            "temp_min_c": min(temps) if temps else None,
-            "temp_max_c": max(temps) if temps else None,
-            "feels_like_avg_c": _mean(feels),
-            "humidity_avg_pct": _mean(humidity),
-            "pressure_avg_hpa": _mean(pressure),
-            "wind_speed_avg_ms": _mean(wind_speed),
-            "wind_deg_avg": _mean(wind_deg),
-            "wind_gust_max_ms": max([g for g in wind_gust if g is not None], default=None),
-            "clouds_avg_pct": _mean(clouds),
-            "visibility_avg_m": _mean(visibility),
-            "precipitation_prob_avg": _mean(pop),
-            "rain_mm": sum(r for r in rain if r is not None) or None,
-            "snow_mm": sum(s for s in snow if s is not None) or None,
-            "weather_main": _mode(weather_mains),
-            "weather_description": _mode(weather_descs),
-            "weather_id": _mode(weather_ids),
-            "sunrise": None,  # not provided per-block by the forecast endpoint
-            "sunset": None,
+            "date": day,
+            "source": source,
+            "temp_avg_c": get("temperature_2m_mean"),
+            "temp_min_c": get("temperature_2m_min"),
+            "temp_max_c": get("temperature_2m_max"),
+            "feels_like_avg_c": get("apparent_temperature_mean"),
+            "humidity_avg_pct": get("relative_humidity_2m_mean"),
+            "pressure_avg_hpa": get("surface_pressure_mean"),
+            "wind_speed_avg_ms": _kmh_to_ms(get("wind_speed_10m_mean")),
+            "wind_deg_avg": get("wind_direction_10m_dominant"),
+            "wind_gust_max_ms": _kmh_to_ms(get("wind_gusts_10m_max")),
+            "clouds_avg_pct": get("cloud_cover_mean"),
+            "visibility_avg_m": None,  # not offered by Open-Meteo's daily block
+            "precipitation_prob_avg": get("precipitation_probability_max"),
+            "rain_mm": get("rain_sum"),
+            "snow_mm": _cm_to_mm(get("snowfall_sum")),
+            "weather_main": weather_main,
+            "weather_description": weather_description,
+            "weather_id": get("weather_code"),
+            "sunrise": get("sunrise"),
+            "sunset": get("sunset"),
             "retrieved_at": retrieved_at,
         })
 
@@ -391,18 +407,18 @@ def _clean_forecast(raw: dict, location: dict) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Historical archive: a local cache in front of the timemachine endpoint
+# Historical archive: a local cache in front of the Open-Meteo archive API
 # ---------------------------------------------------------------------------
 
 def _load_or_fetch_historical(
-    location: dict, days: int, api_key: str, archive_path: Path = HISTORICAL_ARCHIVE_PATH
+    location: dict, days: int, archive_path: Path = HISTORICAL_ARCHIVE_PATH
 ) -> pd.DataFrame:
     """Return real historical weather for this postal code for the last
-    `days` days (strictly before today), fetching from OWM's timemachine
-    endpoint only for dates not already cached on disk. Since past days'
-    weather never changes, this means a city's first request pays for up to
-    `days` calls per postal code, and every later request only pays for the
-    single newly-elapsed day."""
+    `days` days (strictly before today), fetching from Open-Meteo's archive
+    endpoint only for the dates not already cached on disk. Since past days'
+    weather never changes, a city's first request pays for one range call
+    per postal code, and every later request only fetches newly-elapsed
+    days (also as a single range call, when there's more than one)."""
     today = datetime.now(tz=timezone.utc).date()
     needed_dates = [today - timedelta(days=offset) for offset in range(1, days + 1)]
 
@@ -415,15 +431,12 @@ def _load_or_fetch_historical(
         archive.loc[archive["postal_code"] == location["postal_code"], "date"]
     )
 
-    new_rows = []
-    for target_date in needed_dates:
-        if target_date.isoformat() in cached_dates:
-            continue
-        raw = _fetch_historical_day(location["lat"], location["lon"], target_date, api_key)
-        new_rows.append(_clean_historical(raw, location, target_date))
+    missing_dates = sorted(d for d in needed_dates if d.isoformat() not in cached_dates)
 
-    if new_rows:
-        new_df = pd.DataFrame(new_rows, columns=DETAIL_COLUMNS)
+    if missing_dates:
+        raw = _fetch_historical_range(location["lat"], location["lon"], missing_dates[0], missing_dates[-1])
+        new_df = _clean_daily(raw, location, source="historical")
+        new_df = new_df[new_df["date"].isin({d.isoformat() for d in missing_dates})]
         new_df[DETAIL_NUMERIC_COLS] = new_df[DETAIL_NUMERIC_COLS].apply(pd.to_numeric, errors="coerce")
         archive = pd.concat([archive, new_df], ignore_index=True)
         archive = archive.sort_values(["postal_code", "date"]).reset_index(drop=True)
@@ -438,63 +451,6 @@ def _load_or_fetch_historical(
     return window[DETAIL_COLUMNS]
 
 
-DETAIL_NUMERIC_COLS = [
-    "lat", "lon", "temp_avg_c", "temp_min_c", "temp_max_c", "feels_like_avg_c",
-    "humidity_avg_pct", "pressure_avg_hpa", "wind_speed_avg_ms", "wind_deg_avg",
-    "wind_gust_max_ms", "clouds_avg_pct", "visibility_avg_m",
-    "precipitation_prob_avg", "rain_mm", "snow_mm", "weather_id",
-]
-
-
-def _mode_series(s: pd.Series):
-    s = s.dropna()
-    return s.mode().iloc[0] if not s.empty else None
-
-
-def _first_valid(s: pd.Series):
-    s = s.dropna()
-    return s.iloc[0] if not s.empty else None
-
-
-def _aggregate_to_city(detail: pd.DataFrame) -> pd.DataFrame:
-    """Collapse detail rows (one per postal code per date per source) into
-    one row per date per source for the city: numeric fields are averaged
-    across the sampled postal codes, weather condition is the mode, and the
-    contributing postal codes are recorded rather than dropped."""
-    if detail.empty:
-        return pd.DataFrame(columns=CITY_COLUMNS)
-
-    grouped = detail.groupby(["province", "city", "date", "source"], dropna=False)
-    city = grouped.agg(
-        lat=("lat", "mean"),
-        lon=("lon", "mean"),
-        temp_avg_c=("temp_avg_c", "mean"),
-        temp_min_c=("temp_min_c", "mean"),
-        temp_max_c=("temp_max_c", "mean"),
-        feels_like_avg_c=("feels_like_avg_c", "mean"),
-        humidity_avg_pct=("humidity_avg_pct", "mean"),
-        pressure_avg_hpa=("pressure_avg_hpa", "mean"),
-        wind_speed_avg_ms=("wind_speed_avg_ms", "mean"),
-        wind_deg_avg=("wind_deg_avg", "mean"),
-        wind_gust_max_ms=("wind_gust_max_ms", "mean"),
-        clouds_avg_pct=("clouds_avg_pct", "mean"),
-        visibility_avg_m=("visibility_avg_m", "mean"),
-        precipitation_prob_avg=("precipitation_prob_avg", "mean"),
-        rain_mm=("rain_mm", "mean"),
-        snow_mm=("snow_mm", "mean"),
-        weather_main=("weather_main", _mode_series),
-        weather_description=("weather_description", _mode_series),
-        weather_id=("weather_id", _mode_series),
-        sunrise=("sunrise", _first_valid),
-        sunset=("sunset", _first_valid),
-        retrieved_at=("retrieved_at", "max"),
-        postal_codes_sampled=("postal_code", lambda s: ",".join(sorted(s.unique()))),
-        n_postal_codes_sampled=("postal_code", "nunique"),
-    ).reset_index()
-
-    return city[CITY_COLUMNS]
-
-
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -502,85 +458,199 @@ def _aggregate_to_city(detail: pd.DataFrame) -> pd.DataFrame:
 def weather_info(
     province_name: str,
     city_name: str,
-    api_key: str | None = None,
     historical_days: int = 30,
+    forecast_days: int = 5,
     save_csv: bool = True,
+    engineer: bool = True,
 ) -> pd.DataFrame:
     """Run the full pipeline for one Canadian city and return `uploads`: a
-    single, model-ready daily weather dataframe representing the whole city
-    (aggregated over the city's sampled postal codes), combining:
-      - up to `historical_days` days of real history via OWM's timemachine
-        endpoint, cached locally after first fetch (source="historical")
+    model-ready weather dataframe with one row per postal code per date per
+    source (no aggregation across postal codes), combining:
+      - up to `historical_days` days of real history via Open-Meteo's
+        archive endpoint, cached locally after first fetch (source="historical")
       - today's live observation (source="current")
-      - the next 5 days of forecast (source="forecast")
+      - the next `forecast_days` days of forecast (source="forecast")
 
-    Each city is sampled at multiple postal codes spread across different
-    neighborhoods (see CANADIAN_LOCATIONS); the returned rows are the
-    average across those points, with `postal_codes_sampled` /
-    `n_postal_codes_sampled` recording provenance.
+    The city is sampled at up to POSTAL_CODES_PER_CITY (15) postal codes,
+    spread evenly across its full postal code list for geographic coverage
+    (see select_postal_codes_for_city); each postal code contributes its
+    own rows rather than being averaged into a city-wide figure.
+
+    No API key is required - this pipeline is built on Open-Meteo
+    (https://open-meteo.com/), which is free and doesn't require signup.
 
     Parameters
     ----------
-    province_name, city_name : must match one of the cities in
-        CANADIAN_LOCATIONS (case-insensitive).
-    api_key : OpenWeatherMap API key. Falls back to the OWM_API_KEY
-        environment variable (loaded from .env if python-dotenv is installed).
+    province_name, city_name : must match a province/city in
+        CanadianPostalCodes202403.csv (province may be given as a full name
+        or two-letter abbreviation, case-insensitive). See
+        data/available_locations.md for the full list.
     historical_days : size of the rolling historical window to pull from the
         local archive (default 30).
+    forecast_days : number of days of forecast to include, starting today
+        (default 5).
     save_csv : also persist the result to data/uploads/<province>_<city>.csv.
+    engineer : run engineer_features() on the result before returning/saving
+        (default True), adding model-ready numeric features next to the
+        raw date/time and weather text columns they're derived from (see
+        engineer_features). Pass False to skip it and get only the raw
+        columns.
     """
-    key = _get_api_key(api_key)
-
-    reference = build_postal_code_reference(api_key=key)
-    matches = reference[
-        (reference["province"].str.casefold() == province_name.casefold())
-        & (reference["city"].str.casefold() == city_name.casefold())
-    ]
-    if matches.empty:
-        available = ", ".join(
-            f"{c}, {p}" for p, c in reference[["province", "city"]].drop_duplicates().itertuples(index=False)
-        )
-        raise ValueError(
-            f"No reference location for province={province_name!r}, city={city_name!r}. "
-            f"Available: {available}"
-        )
+    locations = select_postal_codes_for_city(province_name, city_name)
 
     detail_frames = []
-    for location in matches.to_dict("records"):
-        current_raw = _fetch_current_weather(location["lat"], location["lon"], key)
-        current_row = _clean_current(current_raw, location)
+    for location in locations:
+        current_and_forecast = _fetch_current_and_forecast(location["lat"], location["lon"], forecast_days + 1)
+        forecast_df = _clean_daily(current_and_forecast, location, source="forecast")
 
-        forecast_raw = _fetch_forecast(location["lat"], location["lon"], key)
-        forecast_df = _clean_forecast(forecast_raw, location)
-        # Drop the forecast's partial entry for today; the real observation
-        # (current_row) already covers it.
-        forecast_df = forecast_df[forecast_df["date"] != current_row["date"]]
+        today_iso = (current_and_forecast.get("current") or {}).get("time", "")[:10]
+        today_row = forecast_df[forecast_df["date"] == today_iso]
+        today_sunrise = today_row["sunrise"].iloc[0] if not today_row.empty else None
+        today_sunset = today_row["sunset"].iloc[0] if not today_row.empty else None
 
-        historical_df = _load_or_fetch_historical(location, historical_days, key)
+        current_row = _clean_current(current_and_forecast, location, today_sunrise, today_sunset)
         current_df = pd.DataFrame([current_row], columns=DETAIL_COLUMNS)
+
+        # Drop the forecast's entry for today; the real observation
+        # (current_row) already covers it.
+        forecast_df = forecast_df[forecast_df["date"] != today_iso]
+
+        historical_df = _load_or_fetch_historical(location, historical_days)
 
         point_frames = [df for df in (historical_df, current_df, forecast_df) if not df.empty]
         for df in point_frames:
             df[DETAIL_NUMERIC_COLS] = df[DETAIL_NUMERIC_COLS].apply(pd.to_numeric, errors="coerce")
         detail_frames.extend(point_frames)
 
-    detail = pd.concat(detail_frames, ignore_index=True)
-
-    uploads = _aggregate_to_city(detail)
+    uploads = pd.concat(detail_frames, ignore_index=True)
     uploads["date"] = pd.to_datetime(uploads["date"])
     uploads["source"] = pd.Categorical(uploads["source"], categories=["historical", "current", "forecast"])
-    uploads = uploads.sort_values("date").reset_index(drop=True)
+    uploads = uploads.sort_values(["postal_code", "date"]).reset_index(drop=True)
+
+    if engineer:
+        uploads = engineer_features(uploads)
 
     if save_csv:
-        province, city = matches.iloc[0][["province", "city"]]
-        slug = f"{province}_{city}".replace(" ", "-")
+        province_full = locations[0]["province"]
+        slug = f"{province_full}_{city_name}".replace(" ", "-")
         out_path = UPLOADS_DIR / f"{slug}.csv"
         uploads.to_csv(out_path, index=False)
 
     return uploads
 
 
+# ---------------------------------------------------------------------------
+# Stage 4 (optional): feature engineering for modeling
+# ---------------------------------------------------------------------------
+
+_PRECIP_INTENSITY_KEYWORDS = [
+    (3, ("heavy", "dense", "violent")),
+    (2, ("moderate",)),
+    (1, ("light", "slight")),
+]
+
+
+def _precip_intensity(description) -> int:
+    if not isinstance(description, str) or not description:
+        return 0
+    text = description.casefold()
+    for level, keywords in _PRECIP_INTENSITY_KEYWORDS:
+        if any(kw in text for kw in keywords):
+            return level
+    return 0
+
+
+def _to_unix(series: pd.Series) -> pd.Series:
+    """Convert a date/timestamp column (string or datetime, tz-aware or
+    naive-but-UTC) to Unix seconds (float, since NaT becomes NaN)."""
+    dt = pd.to_datetime(series, utc=True, errors="coerce")
+    return (dt - pd.Timestamp("1970-01-01", tz="UTC")) / pd.Timedelta(seconds=1)
+
+
+def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add model-ready numeric features derived from `uploads`'s date/time
+    and weather text columns, for side-by-side inspection - the original
+    columns are kept, not dropped, and each engineered column is placed
+    immediately next to the raw column it was derived from. Returns a new
+    dataframe; `df` is not modified in place. postal_code/province/city/
+    lat/lon/weather_id are untouched (weather_id is already numeric).
+
+    - date, sunrise, sunset, retrieved_at -> Unix seconds, inserted right
+      after each (date_unix, sunrise_unix, sunset_unix, retrieved_at_unix)
+    - source -> one-hot columns inserted right after it
+      (source_historical/source_current/source_forecast)
+    - weather_main -> one-hot columns inserted right after it
+      (weather_clear/weather_clouds/... - see WEATHER_MAIN_CATEGORIES for
+      the full fixed set, so columns are consistent across calls even if a
+      condition never occurred)
+    - weather_description -> precip_intensity (0=none/unspecified,
+      1=light/slight, 2=moderate, 3=heavy/dense/violent) and is_freezing
+      (1 if the description mentions freezing rain/drizzle, else 0),
+      inserted right after it
+    """
+    df = df.copy()
+
+    date_unix = _to_unix(df["date"]).rename("date_unix")
+    sunrise_unix = _to_unix(df["sunrise"]).rename("sunrise_unix")
+    sunset_unix = _to_unix(df["sunset"]).rename("sunset_unix")
+    retrieved_at_unix = _to_unix(df["retrieved_at"]).rename("retrieved_at_unix")
+
+    source_dummies = pd.get_dummies(
+        pd.Categorical(df["source"], categories=["historical", "current", "forecast"]),
+        prefix="source",
+    ).astype(int)
+
+    weather_dummies = pd.get_dummies(
+        pd.Categorical(df["weather_main"], categories=WEATHER_MAIN_CATEGORIES),
+        prefix="weather",
+    ).astype(int)
+    weather_dummies.columns = [c.casefold() for c in weather_dummies.columns]
+
+    precip_intensity = df["weather_description"].map(_precip_intensity).rename("precip_intensity")
+    is_freezing = df["weather_description"].fillna("").str.contains("freezing").astype(int).rename("is_freezing")
+
+    df = pd.concat(
+        [
+            df.reset_index(drop=True),
+            date_unix.reset_index(drop=True),
+            sunrise_unix.reset_index(drop=True),
+            sunset_unix.reset_index(drop=True),
+            retrieved_at_unix.reset_index(drop=True),
+            source_dummies.reset_index(drop=True),
+            weather_dummies.reset_index(drop=True),
+            precip_intensity.reset_index(drop=True),
+            is_freezing.reset_index(drop=True),
+        ],
+        axis=1,
+    )
+
+    # Reinsert each engineered column (or group of one-hot columns)
+    # immediately after the raw column it was derived from.
+    ordered = []
+    for col in DETAIL_COLUMNS:
+        ordered.append(col)
+        if col == "date":
+            ordered.append("date_unix")
+        elif col == "sunrise":
+            ordered.append("sunrise_unix")
+        elif col == "sunset":
+            ordered.append("sunset_unix")
+        elif col == "retrieved_at":
+            ordered.append("retrieved_at_unix")
+        elif col == "source":
+            ordered.extend(source_dummies.columns)
+        elif col == "weather_main":
+            ordered.extend(weather_dummies.columns)
+        elif col == "weather_description":
+            ordered.extend(["precip_intensity", "is_freezing"])
+
+    return df[ordered]
+
+
 if __name__ == "__main__":
     uploads = weather_info("Ontario", "Toronto")
     print(uploads.to_string(max_cols=10))
-    print(f"\nrows={len(uploads)}, sources={uploads['source'].value_counts().to_dict()}")
+    print(
+        f"\nrows={len(uploads)}, postal_codes={uploads['postal_code'].nunique()}, "
+        f"sources={uploads['source'].value_counts().to_dict()}"
+    )

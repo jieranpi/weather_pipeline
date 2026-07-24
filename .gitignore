@@ -1,5 +1,6 @@
 .env
-data/
+data/*
+!data/available_locations.md
 __pycache__/
 *.pyc
 .venv/
