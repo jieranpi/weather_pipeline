@@ -1,16 +1,16 @@
 # Weather App
 
-A Canadian **current weather** pipeline built on [OpenWeatherMap](https://openweathermap.org/current)'s free API tier. It returns today's live conditions, with one row per postal code, for any city in Canada. Run it interactively from the command line and it'll ask which province and city you want.
+A Canadian **current weather** pipeline built on [OpenWeatherMap](https://openweathermap.org/current)'s free API tier. It returns today's live conditions, with one row per postal code, for any city in Canada. Run it interactively from the command line and it'll ask which province and city you want, then how many postal codes to sample.
 
 ## How it works
 
 The pipeline runs in three stages:
 
-1. **Reference data** — postal codes, with city, province, and lat/lon, are looked up from `mban_db.uploads.ca_postal_codes` over PostgreSQL (every Canadian postal code) rather than a hand-curated list or a geocoding API call. For each requested city, 15 postal codes are sampled, spread evenly across the city's full postal code list so the sample spans the city geographically rather than clustering in one neighborhood.
+1. **Reference data** — postal codes, with city, province, and lat/lon, are looked up from `mban_db.uploads.ca_postal_codes` over PostgreSQL (every Canadian postal code) rather than a hand-curated list or a geocoding API call. For each requested city, `n_postal_codes` postal codes are sampled (default 15, user-configurable — see below), spread evenly across the city's full postal code list so the sample spans the city geographically rather than clustering in one neighborhood. A city only has so many postal codes, so requesting more than that — however large — is simply capped to the city's total.
 
-2. **Weather retrieval** — for each of a city's 15 sampled postal codes, today's live current weather is fetched from OpenWeatherMap (`api.openweathermap.org/data/2.5/weather`) — this endpoint is on OWM's free tier, no paid subscription required.
+2. **Weather retrieval** — for each of a city's sampled postal codes, today's live current weather is fetched from OpenWeatherMap (`api.openweathermap.org/data/2.5/weather`) — this endpoint is on OWM's free tier, no paid subscription required.
 
-3. **Cleaning** — every response is normalized into a shared schema. Rows are **not** aggregated across postal codes: each row represents one postal code's live reading, so the output is 15 real points per city rather than a single city-wide average.
+3. **Cleaning** — every response is normalized into a shared schema. Rows are **not** aggregated across postal codes: each row represents one postal code's live reading, so the output is one real point per sampled postal code rather than a single city-wide average.
 
 4. **Feature engineering** (`engineer=True` by default) — a few derived columns are added right next to the raw column they come from: `date` → `date_unix` (Unix seconds), `weather_main` → one-hot `weather_main_<category>` columns, and `wind_deg_avg` → `wind_deg_sin` / `wind_deg_cos` (direction as a continuous vector, avoiding the 359°/0° wraparound). Pass `engineer=False` to `weather_info()` to skip this and get only the raw columns.
 
@@ -43,6 +43,7 @@ Canadian Current Weather
 
 Which province do you live in? (name or abbreviation, e.g. Ontario or ON): Ontario
 Which city would you like the weather for? Toronto
+How many postal codes would you like to sample? (1-49): 15
 
 Fetching current weather for Toronto, Ontario...
 ...
@@ -51,15 +52,18 @@ Saved to data/uploads/Ontario_Toronto.csv
 Uploaded to PostgreSQL (uploads.on_toronto)
 ```
 
+The valid range shown in that last prompt (`1-49` above) is however many postal codes that city actually has — looked up right after you pick a province and city, via `count_postal_codes_for_city`. Entering a number larger than that range — however large — isn't rejected, it's simply capped to the city's total.
+
 Or call the pipeline directly from Python:
 
 ```python
-from weather_pipeline import weather_info
+from weather_pipeline import weather_info, count_postal_codes_for_city
 
-current = weather_info("Ontario", "Toronto")
+count_postal_codes_for_city("Ontario", "Toronto")  # -> 49, the valid range's upper bound
+current = weather_info("Ontario", "Toronto", n_postal_codes=30)
 ```
 
-This returns a DataFrame (`current`) with **one row per sampled postal code** (up to 15), not aggregated into a city-wide figure. By default the result is also saved to `data/uploads/<province>_<city>.csv`.
+This returns a DataFrame (`current`) with **one row per sampled postal code**, not aggregated into a city-wide figure. `n_postal_codes` defaults to `POSTAL_CODES_PER_CITY` (15) and is capped to the city's actual postal code count if set higher. By default the result is also saved to `data/uploads/<province>_<city>.csv`.
 
 `province_name` accepts either a full province name (`"Ontario"`) or its two-letter abbreviation (`"ON"`), case-insensitive.
 

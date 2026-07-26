@@ -6,10 +6,13 @@ needed.
 Stage 1 - Reference data: postal codes are looked up from
 mban_db.uploads.ca_postal_codes over PostgreSQL (every Canadian postal
 code, with region, province, and lat/lon), rather than a hand-curated list
-or a geocoding API call. For each requested city, up to
-POSTAL_CODES_PER_CITY (15) postal codes are sampled, spread evenly across
-the city's full postal code list so the sample spans the city
-geographically rather than clustering in one neighborhood.
+or a geocoding API call. For each requested city, up to n_postal_codes
+postal codes are sampled (see weather_info's n_postal_codes parameter,
+default POSTAL_CODES_PER_CITY = 15), spread evenly across the city's full
+postal code list so the sample spans the city geographically rather than
+clustering in one neighborhood. Use count_postal_codes_for_city to look up
+how many postal codes a given city actually has before choosing n, since a
+requested count larger than that is simply capped to the city's total.
 
 Stage 2 - Weather retrieval: for whichever city weather_info() is called
 with, today's live current weather (/data/2.5/weather) is fetched
@@ -155,6 +158,26 @@ def _get_postal_code_database_url(database_url: str | None) -> str:
     return url
 
 
+def count_postal_codes_for_city(
+    province_name: str, city_name: str, database_url: str | None = None
+) -> int:
+    """Return how many postal codes exist for a city, i.e. the largest
+    n_postal_codes that select_postal_codes_for_city / weather_info can
+    actually sample for it. Intended to be called right after a user picks a
+    province and city, so a valid range can be shown before they're asked to
+    choose how many postal codes to sample - since that number can be
+    arbitrarily large, it always gets capped to this count."""
+    import psycopg2
+
+    abbr = _resolve_province_abbr(province_name)
+    province_full = PROVINCE_ABBR_TO_NAME[abbr]
+
+    query = _load_sql("count_postal_codes.sql").format(table=POSTAL_CODE_TABLE_NAME)
+    with psycopg2.connect(_get_postal_code_database_url(database_url)) as conn:
+        result = pd.read_sql(query, conn, params=(province_full, city_name.strip()))
+    return int(result["n"].iloc[0])
+
+
 def select_postal_codes_for_city(
     province_name: str, city_name: str, n: int = POSTAL_CODES_PER_CITY, database_url: str | None = None
 ) -> list[dict]:
@@ -181,7 +204,10 @@ def select_postal_codes_for_city(
         )
 
     if len(matches) > n:
-        positions = sorted({round(i * (len(matches) - 1) / (n - 1)) for i in range(n)})
+        if n == 1:
+            positions = [0]
+        else:
+            positions = sorted({round(i * (len(matches) - 1) / (n - 1)) for i in range(n)})
         remaining = [i for i in range(len(matches)) if i not in positions]
         while len(positions) < n and remaining:
             positions.append(remaining.pop(0))
@@ -488,6 +514,7 @@ def save_to_postgres(
 def weather_info(
     province_name: str,
     city_name: str,
+    n_postal_codes: int = POSTAL_CODES_PER_CITY,
     api_key: str | None = None,
     save_csv: bool = True,
     save_to_db: bool = False,
@@ -499,10 +526,13 @@ def weather_info(
     a dataframe with one row per sampled postal code (no aggregation across
     postal codes).
 
-    The city is sampled at up to POSTAL_CODES_PER_CITY (15) postal codes,
-    spread evenly across its full postal code list for geographic coverage
-    (see select_postal_codes_for_city); each postal code contributes its
-    own row rather than being averaged into a city-wide figure.
+    The city is sampled at up to n_postal_codes postal codes, spread evenly
+    across its full postal code list for geographic coverage (see
+    select_postal_codes_for_city); each postal code contributes its own row
+    rather than being averaged into a city-wide figure. A city only has so
+    many postal codes, so requesting more than that (however large) simply
+    returns all of them - call count_postal_codes_for_city(province_name,
+    city_name) first to find that ceiling.
 
     Uses OpenWeatherMap's free current-weather endpoint - requires an API
     key (pass api_key=..., or set OWM_API_KEY in the environment / a .env
@@ -514,6 +544,9 @@ def weather_info(
         mban_db.uploads.ca_postal_codes (province may be given as a full name
         or two-letter abbreviation, case-insensitive). See
         data/available_locations.md for the full list.
+    n_postal_codes : how many postal codes to sample for this city. Defaults
+        to POSTAL_CODES_PER_CITY (15); capped to the city's actual postal
+        code count (see count_postal_codes_for_city) if larger.
     save_csv : also persist the result to data/uploads/<province>_<city>.csv.
     save_to_db : also upsert the result into a per-city PostgreSQL table
         (see save_to_postgres and city_table_name), keyed on (postal_code,
@@ -525,8 +558,11 @@ def weather_info(
         that function for the full list), each placed next to the raw
         column it's computed from. Default True.
     """
+    if n_postal_codes < 1:
+        raise ValueError(f"n_postal_codes must be at least 1, got {n_postal_codes!r}.")
+
     key = _get_api_key(api_key)
-    locations = select_postal_codes_for_city(province_name, city_name)
+    locations = select_postal_codes_for_city(province_name, city_name, n=n_postal_codes)
 
     rows = []
     for location in locations:
