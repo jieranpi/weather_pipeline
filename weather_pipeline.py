@@ -1,32 +1,8 @@
-"""
-Canadian current-weather pipeline built on the OpenWeatherMap free API tier
-(https://openweathermap.org/current) - just an API key, no paid subscription
-needed.
+"""Canadian current-weather pipeline built on the OpenWeatherMap free API tier.
 
-Stage 1 - Reference data: postal codes are looked up from
-mban_db.uploads.ca_postal_codes over PostgreSQL (every Canadian postal
-code, with region, province, and lat/lon), rather than a hand-curated list
-or a geocoding API call. For each requested city, up to n_postal_codes
-postal codes are sampled (see weather_info's n_postal_codes parameter,
-default POSTAL_CODES_PER_CITY = 15), spread evenly across the city's full
-postal code list so the sample spans the city geographically rather than
-clustering in one neighborhood. Use count_postal_codes_for_city to look up
-how many postal codes a given city actually has before choosing n, since a
-requested count larger than that is simply capped to the city's total.
-
-Stage 2 - Weather retrieval: for whichever city weather_info() is called
-with, today's live current weather (/data/2.5/weather) is fetched
-separately for each of that city's sampled postal codes.
-
-Stage 3 - Cleaning: every response is normalized into one shared schema,
-with one row per postal code - no aggregation across postal codes, so each
-row represents a single real point rather than a city-wide average.
-
-Stage 4 - Feature engineering (engineer=True by default): a handful of
-derived columns are added right next to the raw column they come from -
-date -> date_unix, weather_main -> one-hot weather_main_<category> columns,
-wind_deg_avg -> wind_deg_sin/wind_deg_cos - so raw and engineered columns
-stay readable side by side.
+Postal codes are looked up from mban_db.uploads.ca_postal_codes over
+PostgreSQL, sampled per city, fetched from OpenWeatherMap, normalized into
+one row per postal code, and optionally upserted into PostgreSQL.
 
 Usage:
     from weather_pipeline import weather_info
@@ -50,9 +26,7 @@ _PACKAGE_TO_MODULE = {"python-dotenv": "dotenv"}
 
 
 def _ensure_dependencies() -> None:
-    """Install any packages from requirements.txt that aren't already
-    importable, so `pip install -r requirements.txt` isn't a separate manual
-    step before running the pipeline."""
+    """Install any packages from requirements.txt that aren't already importable."""
     if not REQUIREMENTS_PATH.exists():
         return
 
@@ -99,8 +73,6 @@ SQL_DIR = BASE_DIR / "sql"
 
 @lru_cache(maxsize=None)
 def _load_sql(filename: str) -> str:
-    """Read a query template from sql/, so SQL text lives in .sql files
-    rather than inline in this module."""
     return (SQL_DIR / filename).read_text(encoding="utf-8")
 
 
@@ -134,8 +106,7 @@ PROVINCE_NAME_TO_ABBR = {name.casefold(): abbr for abbr, name in PROVINCE_ABBR_T
 
 
 def _resolve_province_abbr(province_name: str) -> str:
-    """Accept either a full province name ("Ontario") or its two-letter
-    abbreviation ("ON"), case-insensitive, and return the abbreviation."""
+    """Accept a full province name or its two-letter abbreviation, case-insensitive."""
     key = province_name.strip().casefold()
     if key.upper() in PROVINCE_ABBR_TO_NAME:
         return key.upper()
@@ -161,12 +132,8 @@ def _get_postal_code_database_url(database_url: str | None) -> str:
 def count_postal_codes_for_city(
     province_name: str, city_name: str, database_url: str | None = None
 ) -> int:
-    """Return how many postal codes exist for a city, i.e. the largest
-    n_postal_codes that select_postal_codes_for_city / weather_info can
-    actually sample for it. Intended to be called right after a user picks a
-    province and city, so a valid range can be shown before they're asked to
-    choose how many postal codes to sample - since that number can be
-    arbitrarily large, it always gets capped to this count."""
+    """Return how many postal codes exist for a city (the cap applied by
+    select_postal_codes_for_city / weather_info)."""
     import psycopg2
 
     abbr = _resolve_province_abbr(province_name)
@@ -183,9 +150,7 @@ def select_postal_codes_for_city(
 ) -> list[dict]:
     """Return up to `n` postal codes (postal_code/province/city/lat/lon) for
     a city, sampled evenly across its full postal code list (sorted by
-    postal code) so the sample spans the city geographically rather than
-    clustering in one area. Queries mban_db.uploads.ca_postal_codes directly
-    rather than loading the whole table (~900k rows) into memory."""
+    postal code) for geographic spread."""
     import psycopg2
 
     abbr = _resolve_province_abbr(province_name)
@@ -227,9 +192,8 @@ def select_postal_codes_for_city(
 
 
 def write_available_locations_doc(path: Path = AVAILABLE_LOCATIONS_DOC_PATH, database_url: str | None = None) -> Path:
-    """Regenerate the markdown doc listing every province and every city
-    available in the postal code lookup table. Run this again if
-    mban_db.uploads.ca_postal_codes is ever refreshed."""
+    """Regenerate the markdown doc listing every province and city available
+    in the postal code lookup table."""
     import psycopg2
 
     query = _load_sql("available_locations.sql").format(table=POSTAL_CODE_TABLE_NAME)
@@ -355,9 +319,7 @@ def _clean_current(raw: dict, location: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def _insert_after(df: pd.DataFrame, after: str, columns: dict) -> pd.DataFrame:
-    """Insert `columns` (name -> Series) into `df` immediately following the
-    `after` column, so a derived column stays visually next to the raw
-    column it came from."""
+    """Insert `columns` (name -> Series) into `df` immediately following `after`."""
     pos = df.columns.get_loc(after) + 1
     for offset, (name, series) in enumerate(columns.items()):
         df.insert(pos + offset, name, series)
@@ -365,14 +327,8 @@ def _insert_after(df: pd.DataFrame, after: str, columns: dict) -> pd.DataFrame:
 
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add derived columns next to the raw columns they're computed from:
-
-    - date -> date_unix (Unix seconds, midnight UTC of `date`)
-    - weather_main -> one-hot weather_main_<category> columns (only the
-      categories present in `df`)
-    - wind_deg_avg -> wind_deg_sin / wind_deg_cos (direction as a
-      continuous 2D vector, avoiding the 359/0 degree wraparound)
-    """
+    """Add date_unix, one-hot weather_main_<category>, and wind_deg_sin/cos
+    columns next to the raw columns they're computed from."""
     df = df.copy()
 
     date_unix = pd.to_datetime(df["date"]).astype("int64") // 10**9
@@ -381,6 +337,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     dummies = pd.get_dummies(df["weather_main"], prefix="weather_main", dtype=int)
     df = _insert_after(df, "weather_main", {col: dummies[col] for col in dummies.columns})
 
+    # sin/cos avoids the 359/0 degree wraparound discontinuity
     wind_deg_rad = np.deg2rad(df["wind_deg_avg"])
     df = _insert_after(df, "wind_deg_avg", {
         "wind_deg_sin": np.sin(wind_deg_rad),
@@ -401,17 +358,14 @@ _NON_IDENTIFIER_CHARS_RE = re.compile(r"[^a-z0-9]+")
 
 
 def city_table_name(province_name: str, city_name: str, schema: str = WEATHER_SCHEMA_NAME) -> str:
-    """Build a per-province/city weather table name, e.g. ("Ontario",
-    "Toronto") -> "uploads.on_toronto", so each city's weather lands in its
-    own table instead of one shared table."""
+    """e.g. ("Ontario", "Toronto") -> "uploads.on_toronto"."""
     abbr = _resolve_province_abbr(province_name).lower()
     city_slug = _NON_IDENTIFIER_CHARS_RE.sub("_", city_name.strip().casefold()).strip("_")
     return f"{schema}.{abbr}_{city_slug}"
 
 
 def _parse_table_name(table_name: str) -> list[str]:
-    """Split a possibly schema-qualified table name ("uploads.prov_city")
-    into its parts, validating each part is a safe SQL identifier."""
+    """Split "uploads.prov_city" into parts, validating each is a safe SQL identifier."""
     parts = table_name.split(".")
     if len(parts) > 2 or not all(_IDENTIFIER_RE.fullmatch(p) for p in parts):
         raise ValueError(f"Invalid table name {table_name!r}")
@@ -421,9 +375,8 @@ _CREATE_TABLE_SQL = _load_sql("create_weather_table.sql")
 
 
 def _sql_type_for_dtype(dtype) -> str:
-    """Map a pandas dtype to a PostgreSQL column type, for engineered
-    columns that aren't part of the fixed _CREATE_TABLE_SQL schema (e.g. the
-    weather_main_<category> one-hot columns, which vary by call)."""
+    """Map a pandas dtype to a PostgreSQL column type, for engineered columns
+    not in the fixed _CREATE_TABLE_SQL schema."""
     if pd.api.types.is_bool_dtype(dtype):
         return "BOOLEAN"
     if pd.api.types.is_integer_dtype(dtype):
@@ -449,18 +402,11 @@ def save_to_postgres(
     table_name: str,
     database_url: str | None = None,
 ) -> int:
-    """Upsert `df` (as produced by weather_info) into a PostgreSQL table
-    (see city_table_name for the per-city naming convention), keyed on
-    (postal_code, date): rows for a postal code/date already in the table
-    are updated in place, everything else is inserted. Creates the table if
-    it doesn't exist yet, and adds any columns in `df` beyond the fixed raw
-    schema (e.g. engineer_features' weather_main_<category> columns) via
-    ALTER TABLE ADD COLUMN IF NOT EXISTS.
+    """Upsert `df` into a PostgreSQL table, keyed on (postal_code, date).
+    Creates the table if needed and adds any columns in `df` beyond the
+    fixed raw schema via ALTER TABLE ADD COLUMN IF NOT EXISTS.
 
-    Requires a PostgreSQL connection string, either passed as
-    database_url=..., or set as DATABASE_URL in the environment / a .env
-    file (postgresql://user:password@host:port/dbname).
-
+    Requires database_url=... or DATABASE_URL in the environment / a .env file.
     Returns the number of rows written.
     """
     import psycopg2
@@ -522,41 +468,21 @@ def weather_info(
     table_name: str | None = None,
     engineer: bool = True,
 ) -> pd.DataFrame:
-    """Fetch today's live current weather for one Canadian city and return
-    a dataframe with one row per sampled postal code (no aggregation across
-    postal codes).
-
-    The city is sampled at up to n_postal_codes postal codes, spread evenly
-    across its full postal code list for geographic coverage (see
-    select_postal_codes_for_city); each postal code contributes its own row
-    rather than being averaged into a city-wide figure. A city only has so
-    many postal codes, so requesting more than that (however large) simply
-    returns all of them - call count_postal_codes_for_city(province_name,
-    city_name) first to find that ceiling.
-
-    Uses OpenWeatherMap's free current-weather endpoint - requires an API
-    key (pass api_key=..., or set OWM_API_KEY in the environment / a .env
-    file). See https://openweathermap.org/appid to get one for free.
+    """Fetch today's current weather for one Canadian city: one row per
+    sampled postal code, no aggregation. Requires an API key (pass
+    api_key=..., or set OWM_API_KEY in the environment / a .env file).
 
     Parameters
     ----------
     province_name, city_name : must match a province/city in
-        mban_db.uploads.ca_postal_codes (province may be given as a full name
-        or two-letter abbreviation, case-insensitive). See
-        data/available_locations.md for the full list.
-    n_postal_codes : how many postal codes to sample for this city. Defaults
-        to POSTAL_CODES_PER_CITY (15); capped to the city's actual postal
-        code count (see count_postal_codes_for_city) if larger.
-    save_csv : also persist the result to data/uploads/<province>_<city>.csv.
-    save_to_db : also upsert the result into a per-city PostgreSQL table
-        (see save_to_postgres and city_table_name), keyed on (postal_code,
-        date). Requires database_url=... or DATABASE_URL in the environment
-        / a .env file.
-    table_name : override the per-city table name computed by
-        city_table_name(province_name, city_name).
-    engineer : also add the derived columns from engineer_features (see
-        that function for the full list), each placed next to the raw
-        column it's computed from. Default True.
+        mban_db.uploads.ca_postal_codes. See data/available_locations.md.
+    n_postal_codes : capped to the city's actual postal code count
+        (see count_postal_codes_for_city) if larger.
+    save_csv : persist to data/uploads/<province>_<city>.csv.
+    save_to_db : upsert into a per-city PostgreSQL table (see save_to_postgres),
+        keyed on (postal_code, date).
+    table_name : override the table name computed by city_table_name.
+    engineer : add derived columns from engineer_features. Default True.
     """
     if n_postal_codes < 1:
         raise ValueError(f"n_postal_codes must be at least 1, got {n_postal_codes!r}.")

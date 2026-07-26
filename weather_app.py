@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""
-Interactive CLI for the Canadian current-weather pipeline (weather_pipeline.py).
+"""Interactive CLI for the Canadian current-weather pipeline (weather_pipeline.py).
 
-Prompts for a province, a city, and how many postal codes to sample (the
-valid range is shown once the city is known), fetches today's live current
-weather for that city from OpenWeatherMap (one row per sampled postal
-code), prints a summary, and saves the full result to
-data/uploads/<province>_<city>.csv.
-
-Usage:
-    python weather_app.py
+Prompts for a province, a city, and how many postal codes to sample, then
+fetches today's current weather and saves it to CSV (and optionally
+PostgreSQL).
 """
 
 from __future__ import annotations
@@ -44,10 +38,8 @@ def prompt_city(province_abbr: str) -> str:
 
 
 def prompt_postal_code_count(max_available: int) -> int:
-    """Ask how many postal codes to sample, showing the valid range (1 to
-    however many that city actually has). A number larger than the range -
-    however large - is simply capped to max_available rather than rejected,
-    since that's still a well-defined request ("give me all of them")."""
+    """Ask how many postal codes to sample; a count above max_available is
+    capped rather than rejected."""
     while True:
         raw = input(
             f"How many postal codes would you like to sample? (1-{max_available}): "

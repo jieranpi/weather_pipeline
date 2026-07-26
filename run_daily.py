@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""
-Non-interactive daily runner for the weather pipeline (weather_pipeline.py).
+"""Non-interactive daily runner, triggered by cron/weather_daily.cron.
 
-Loops over CITIES below, calling weather_info(province, city,
-save_to_db=True) for each so today's current weather is upserted into that
-city's PostgreSQL table. A failure on one city is logged and skipped rather
-than aborting the rest.
-
-Intended to be triggered by cron (see cron/weather_daily.cron) rather than
-run interactively - use weather_app.py for that.
-
-Usage:
-    python run_daily.py
+Loops over CITIES, upserting each into PostgreSQL. A failure on one city is
+logged and skipped rather than aborting the rest.
 """
 
 from __future__ import annotations
