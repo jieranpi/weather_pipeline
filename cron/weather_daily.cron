@@ -1,0 +1,9 @@
+# Runs run_daily.py once a day at 07:00 local time, appending output to
+# logs/weather_cron.log. Install with:
+#
+#   (crontab -l 2>/dev/null; cat cron/weather_daily.cron) | crontab -
+#
+# Adjust the path below if the repo lives somewhere other than
+# /Users/xingkaiwu/weather_app, and swap /usr/bin/python3 for the
+# interpreter that has requirements.txt available (e.g. a venv's python3).
+0 7 * * * cd /Users/xingkaiwu/weather_app && /usr/bin/python3 run_daily.py >> logs/weather_cron.log 2>&1
